@@ -24,15 +24,12 @@ Then browse [http://localhost:4000](http://localhost:4000).
   (~30% of which cross category boundaries) and a category breadcrumb.
 - ~300 articles total, fully connected via category pages.
 
-The graph is generated once at boot from a fixed seed, so every attendee
-sees the same site.
+The graph is generated once at boot from a fixed seed.
 
 ## Per-category behavior profiles
 
 Every category has its own behavior profile. This is the whole point of
-the fixture: attendees build a `gen_statem` **per category** that
-adapts to what that category's endpoints are doing. Profiles are
-hardcoded in `Hexapedia.Graph` and do not change at runtime.
+the fixture. Profiles are hardcoded in `Hexapedia.Graph` and do not change at runtime.
 
 | Category            | Profile      | Observable behavior                                                                      | Exercises                                   |
 | ------------------- | ------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------- |

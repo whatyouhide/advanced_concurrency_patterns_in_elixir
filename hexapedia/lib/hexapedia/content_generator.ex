@@ -19,7 +19,9 @@ defmodule Hexapedia.ContentGenerator do
 
   @paragraphs_count length(@paragraphs)
 
-  @doc "Returns an HTML body (3–5 `<p>` tags) deterministically derived from the slug."
+  @doc """
+  Returns an HTML body (3–5 `<p>` tags) deterministically derived from the slug.
+  """
   def body(slug) do
     h = :erlang.phash2(slug)
     count = 3 + rem(h, 3)
