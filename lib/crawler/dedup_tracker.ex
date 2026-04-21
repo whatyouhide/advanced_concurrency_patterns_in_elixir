@@ -5,12 +5,14 @@ defmodule Crawler.DedupTracker do
 
   use GenServer
 
+  @partition_supervisor Crawler.DedupPartitions
+
   @doc """
   Starts the dedup tracker.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
-    GenServer.start_link(__MODULE__, :no_args, name: __MODULE__)
+    GenServer.start_link(__MODULE__, :no_args)
   end
 
   @doc """
@@ -20,7 +22,10 @@ defmodule Crawler.DedupTracker do
   """
   @spec seen_and_mark(String.t()) :: :fresh | :seen
   def seen_and_mark(url) when is_binary(url) do
-    GenServer.call(__MODULE__, {:seen_and_mark, url})
+    GenServer.call(
+      {:via, PartitionSupervisor, {@partition_supervisor, url}},
+      {:seen_and_mark, url}
+    )
   end
 
   @doc """
@@ -28,14 +33,22 @@ defmodule Crawler.DedupTracker do
   """
   @spec reset() :: :ok
   def reset do
-    GenServer.call(__MODULE__, :reset)
+    partitions = PartitionSupervisor.partitions(@partition_supervisor)
+
+    Enum.each(0..(partitions - 1), fn i ->
+      GenServer.call({:via, PartitionSupervisor, {@partition_supervisor, i}}, :reset)
+    end)
   end
 
   # Made public for testing.
   @doc false
   @spec count() :: non_neg_integer()
   def count do
-    GenServer.call(__MODULE__, :count)
+    partitions = PartitionSupervisor.partitions(@partition_supervisor)
+
+    Enum.sum_by(0..(partitions - 1), fn i ->
+      GenServer.call({:via, PartitionSupervisor, {@partition_supervisor, i}}, :count)
+    end)
   end
 
   ## GenServer callbacks

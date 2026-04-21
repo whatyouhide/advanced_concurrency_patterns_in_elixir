@@ -19,24 +19,36 @@ defmodule Mix.Tasks.Bench.DedupTracker do
 
   @shortdoc "Benchmark the dedup tracker"
 
+  @requirements ["app.start"]
   @switches [tasks: :integer, ops: :integer]
   @default_tasks 64
   @default_ops_per_task 5000
 
   @impl Mix.Task
   def run(argv) do
-    {opts, _args} = OptionParser.parse!(argv, strict: @switches)
+    case OptionParser.parse!(argv, strict: @switches) do
+      {opts, [mode]} when mode in ["single", "partitioned"] ->
+        run(
+          mode,
+          Keyword.get(opts, :tasks, @default_tasks),
+          Keyword.get(opts, :ops, @default_ops_per_task)
+        )
 
-    Mix.Task.run("app.start")
-
-    run(
-      Keyword.get(opts, :tasks, @default_tasks),
-      Keyword.get(opts, :ops, @default_ops_per_task)
-    )
+      _other ->
+        Mix.raise("""
+        Usage: mix bench.dedup_tracker MODE [--tasks N] [--ops O]
+        """)
+    end
   end
 
-  defp run(tasks, ops) do
-    Crawler.DedupTracker.reset()
+  defp run(mode, tasks, ops) do
+    dedup_tracker_mod =
+      case mode do
+        "single" -> Crawler.DedupTracker.Single
+        "partitioned" -> Crawler.DedupTracker
+      end
+
+    dedup_tracker_mod.reset()
 
     {elapsed_us, _} =
       :timer.tc(fn ->
@@ -44,7 +56,7 @@ defmodule Mix.Tasks.Bench.DedupTracker do
         |> Enum.map(fn task_id ->
           Task.async(fn ->
             for op_id <- 1..ops do
-              Crawler.DedupTracker.seen_and_mark("https://example.com/#{task_id}-#{op_id}")
+              dedup_tracker_mod.seen_and_mark("https://example.com/#{task_id}-#{op_id}")
             end
           end)
         end)
