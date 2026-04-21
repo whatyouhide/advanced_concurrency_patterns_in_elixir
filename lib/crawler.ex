@@ -3,7 +3,7 @@ defmodule Crawler do
   Entry point for the training crawler.
   """
 
-  alias Crawler.{DedupTracker, HTTP, Parser, Stats}
+  alias Crawler.{Controller, DedupTracker, Parser, Robots, Stats, URL}
 
   require Logger
 
@@ -14,11 +14,15 @@ defmodule Crawler do
           blocked: non_neg_integer(),
           bytes: non_neg_integer(),
           retries: non_neg_integer(),
+          timed_out?: boolean(),
           elapsed_ms: float()
         }
 
   @default_concurrency 50
   @default_max_pages 300
+
+  @enforce_keys [:robots]
+  defstruct inflight: 0, timed_out?: false, robots: nil
 
   @doc """
   Runs a (BFS) crawl starting from `seed_url`. Returns a summary of how
@@ -34,72 +38,97 @@ defmodule Crawler do
   """
   @spec crawl(String.t(), keyword()) :: summary()
   def crawl(seed_url, opts \\ []) when is_binary(seed_url) and is_list(opts) do
-    concurrency = Keyword.get(opts, :concurrency, @default_concurrency)
+    _concurrency = Keyword.get(opts, :concurrency, @default_concurrency)
     max_pages = Keyword.get(opts, :max_pages, @default_max_pages)
 
     DedupTracker.reset()
     Stats.reset()
     :fresh = DedupTracker.seen_and_mark(seed_url)
 
-    {elapsed_us, _} =
+    robots = Robots.load(seed_url)
+    Logger.info("robots.txt loaded: #{inspect(MapSet.to_list(robots))} disallowed")
+
+    state = %__MODULE__{robots: robots}
+
+    {elapsed_us, state} =
       :timer.tc(fn ->
-        run_loop([seed_url], max_pages, concurrency)
+        run_loop([seed_url], max_pages, state)
       end)
 
-    Map.put(Stats.snapshot(), :elapsed_ms, elapsed_us / 1000)
+    Stats.snapshot()
+    |> Map.put(:elapsed_ms, elapsed_us / 1000)
+    |> Map.put(:timed_out?, state.timed_out?)
   end
 
-  defp run_loop([], _max, _conc), do: :ok
-
-  defp run_loop(url_queue, max, conc) do
+  defp run_loop(url_queue, max, state) do
     if Stats.get(:fetched) >= max do
-      :ok
+      state
     else
-      {batch, rest} = Enum.split(url_queue, conc)
-
-      new_links =
-        batch
-        |> Task.async_stream(
-          &fetch_and_extract/1,
-          max_concurrency: conc,
-          ordered: false,
-          timeout: 30_000,
-          on_timeout: :kill_task
-        )
-        |> Enum.flat_map(fn
-          {:ok, {:ok, links}} ->
-            Stats.incr(:fetched)
-            links
-
-          {:ok, {:error, _reason}} ->
-            Stats.incr(:errors)
-            []
-
-          {:exit, _reason} ->
-            Stats.incr(:errors)
-            []
+      dispatched =
+        Enum.count(url_queue, fn url ->
+          dispatch_fetch_request(state, url)
         end)
 
-      fresh_links =
-        for url <- new_links,
-            DedupTracker.seen_and_mark(url) == :fresh,
-            do: url
+      state = update_in(state.inflight, &(&1 + dispatched))
 
-      run_loop(rest ++ fresh_links, max, conc)
+      if state.inflight == 0 do
+        state
+      else
+        await_next_result(max, state)
+      end
     end
   end
 
-  defp fetch_and_extract(url) do
-    case HTTP.fetch(url) do
-      {:ok, %{status: status, body: body}} when status in 200..299 ->
-        Stats.incr(:bytes, byte_size(body))
-        {:ok, Parser.extract_links(body, url)}
+  defp await_next_result(max, state) do
+    receive do
+      {:crawl_result, _slug, url, result} ->
+        state = update_in(state.inflight, &(&1 - 1))
 
-      {:ok, %{status: status}} ->
-        {:error, {:http, status}}
+        new_urls =
+          case result do
+            {:ok, body} ->
+              Stats.incr(:fetched)
+              Stats.incr(:bytes, byte_size(body))
 
-      {:error, %{reason: reason}} ->
-        {:error, reason}
+              body
+              |> Parser.extract_links(url)
+              |> Enum.filter(&(DedupTracker.seen_and_mark(&1) == :fresh))
+
+            {:http_error, 429} ->
+              Stats.incr(:throttled)
+              []
+
+            {:http_error, _status} ->
+              Stats.incr(:errors)
+              []
+
+            {:error, _reason} ->
+              Stats.incr(:errors)
+              []
+          end
+
+        run_loop(new_urls, max, state)
+    after
+      60_000 ->
+        put_in(state.timed_out?, true)
+    end
+  end
+
+  defp dispatch_fetch_request(state, url) do
+    slug =
+      case URL.category(url) do
+        {:ok, slug} -> slug
+        :none -> "_default"
+      end
+
+    if slug in state.robots do
+      Stats.incr(:blocked)
+      Logger.debug("URL blocked by robots.txt: #{url}")
+      false
+    else
+      {:ok, _pid} = Controller.ensure_started(slug, self())
+      :ok = Controller.request(slug, url)
+      true
     end
   end
 end
