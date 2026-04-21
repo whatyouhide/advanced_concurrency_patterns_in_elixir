@@ -7,6 +7,7 @@ defmodule Crawler.Application do
       Crawler.DedupTracker,
       Crawler.DedupTracker.Single,
       Crawler.Stats,
+      Crawler.RateLimiter,
       {PartitionSupervisor,
        child_spec: Crawler.DedupTracker,
        name: Crawler.DedupPartitions,

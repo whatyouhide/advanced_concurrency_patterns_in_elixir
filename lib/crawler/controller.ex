@@ -44,7 +44,7 @@ defmodule Crawler.Controller do
 
   @behaviour :gen_statem
 
-  alias Crawler.HTTP
+  alias Crawler.{HTTP, RateLimiter}
 
   require Logger
 
@@ -56,6 +56,8 @@ defmodule Crawler.Controller do
   @initial_backoff_ms 500
   @max_backoff_ms 30_000
   @suspend_threshold 3
+  @rate_limit 50
+  @rate_window_ms 1_000
 
   # gen_statem "data"
   defstruct [
@@ -205,6 +207,16 @@ defmodule Crawler.Controller do
     end
   end
 
+  # The global rate limiter refused this request. Re-queue the URL and
+  # treat it like a 429: slide into :throttled and try again after the
+  # recovery window.
+  def active(:info, {:fetch_result, url, :rate_limited}, %__MODULE__{} = data) do
+    data = update_in(data.queue, &:queue.in(url, &1))
+    data = demonitor_for_url(data, url)
+    data = update_in(data.inflight, &(&1 - 1))
+    {:next_state, :throttled, data}
+  end
+
   # A request returned a result.
   def active(:info, {:fetch_result, url, result}, %__MODULE__{} = data) do
     forward_result(data, url, result)
@@ -257,6 +269,13 @@ defmodule Crawler.Controller do
     {:keep_state, update_in(data.queue, &:queue.in(url, &1))}
   end
 
+  # A late-arriving rate-limit bounce. Re-queue and wait for recovery.
+  def throttled(:info, {:fetch_result, url, :rate_limited}, %__MODULE__{} = data) do
+    data = update_in(data.queue, &:queue.in(url, &1))
+    data = demonitor_for_url(data, url)
+    {:keep_state, update_in(data.inflight, &(&1 - 1))}
+  end
+
   # Late-arriving results from requests dispatched before we throttled.
   # We need to still forward these to the reply_to PID, but we cannot take
   # on any other request for now (as we're throttled!).
@@ -301,6 +320,13 @@ defmodule Crawler.Controller do
   # We need to queue it.
   def suspended(:cast, {:request, url}, %__MODULE__{} = data) do
     {:keep_state, update_in(data.queue, &:queue.in(url, &1))}
+  end
+
+  # A late-arriving rate-limit bounce. Re-queue and wait for the probe.
+  def suspended(:info, {:fetch_result, url, :rate_limited}, %__MODULE__{} = data) do
+    data = update_in(data.queue, &:queue.in(url, &1))
+    data = demonitor_for_url(data, url)
+    {:keep_state, update_in(data.inflight, &(&1 - 1))}
   end
 
   # Late-arriving results from requests dispatched before we suspended.
@@ -364,10 +390,16 @@ defmodule Crawler.Controller do
     {:ok, pid} =
       Task.start(fn ->
         result =
-          case HTTP.fetch(url) do
-            {:ok, %{status: status, body: body}} when status in 200..299 -> {:ok, body}
-            {:ok, %{status: status}} -> {:http_error, status}
-            {:error, exception} -> {:error, exception}
+          case RateLimiter.take_with(@rate_limit, @rate_window_ms) do
+            :rate_limited ->
+              :rate_limited
+
+            :allowed ->
+              case HTTP.fetch(url) do
+                {:ok, %{status: status, body: body}} when status in 200..299 -> {:ok, body}
+                {:ok, %{status: status}} -> {:http_error, status}
+                {:error, exception} -> {:error, exception}
+              end
           end
 
         send(parent, {:fetch_result, url, result})

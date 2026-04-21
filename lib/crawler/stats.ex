@@ -1,22 +1,27 @@
 defmodule Crawler.Stats do
   @moduledoc """
   Crawler-wide counters.
-
-  Backed by a single GenServer: every increment is a cast and every
-  read is a call.
   """
-
-  use GenServer
 
   @names [:fetched, :errors, :throttled, :blocked, :bytes, :retries]
-  @empty_state Map.new(@names, &{&1, 0})
 
   @doc """
-  Starts the stats server.
+  Starts... nothing.
+
+  This is just a trick so we can neatly keep this in the supervision tree;
+  returning `:ignore` means no process is started and the supervision
+  tree is okay with that.
   """
-  @spec start_link(keyword()) :: GenServer.on_start()
+  @spec start_link(keyword()) :: :ignore
   def start_link([] = _opts) do
-    GenServer.start_link(__MODULE__, :no_args, name: __MODULE__)
+    ref = :counters.new(length(@names), [:write_concurrency])
+    :persistent_term.put({__MODULE__, :ref}, ref)
+    :ignore
+  end
+
+  @doc false
+  def child_spec(opts) do
+    %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, type: :worker}
   end
 
   @doc """
@@ -30,7 +35,7 @@ defmodule Crawler.Stats do
   """
   @spec incr(atom(), integer()) :: :ok
   def incr(name, delta \\ 1) when name in @names and is_integer(delta) do
-    GenServer.cast(__MODULE__, {:incr, name, delta})
+    :counters.add(ref(), index!(name), delta)
   end
 
   @doc """
@@ -38,7 +43,7 @@ defmodule Crawler.Stats do
   """
   @spec get(atom()) :: integer()
   def get(name) when name in @names do
-    GenServer.call(__MODULE__, {:get, name})
+    :counters.get(ref(), index!(name))
   end
 
   @doc """
@@ -46,7 +51,8 @@ defmodule Crawler.Stats do
   """
   @spec snapshot() :: %{atom() => integer()}
   def snapshot do
-    GenServer.call(__MODULE__, :snapshot)
+    ref = ref()
+    Map.new(@names, fn name -> {name, :counters.get(ref, index!(name))} end)
   end
 
   @doc """
@@ -54,31 +60,22 @@ defmodule Crawler.Stats do
   """
   @spec reset() :: :ok
   def reset do
-    GenServer.call(__MODULE__, :reset)
+    ref = ref()
+
+    Enum.each(@names, fn name ->
+      :counters.put(ref, index!(name), 0)
+    end)
   end
 
-  ## GenServer callbacks
-
-  @impl GenServer
-  def init(:no_args) do
-    {:ok, @empty_state}
+  defp ref do
+    :persistent_term.get({__MODULE__, :ref})
   end
 
-  @impl GenServer
-  def handle_cast({:incr, name, delta}, counters) do
-    {:noreply, Map.update!(counters, name, &(&1 + delta))}
+  for {name, index} <- Enum.with_index(@names, 1) do
+    defp index!(unquote(name)), do: unquote(index)
   end
 
-  @impl GenServer
-  def handle_call({:get, name}, _from, counters) do
-    {:reply, Map.fetch!(counters, name), counters}
-  end
-
-  def handle_call(:snapshot, _from, counters) do
-    {:reply, counters, counters}
-  end
-
-  def handle_call(:reset, _from, _counters) do
-    {:reply, :ok, @empty_state}
+  defp index!(name) do
+    raise ArgumentError, "unknown stats counter #{inspect(name)}"
   end
 end
