@@ -105,6 +105,9 @@ defmodule Crawler do
             {:error, _reason} ->
               Stats.incr(:errors)
               []
+
+            :shutdown ->
+              []
           end
 
         run_loop(new_urls, max, state)

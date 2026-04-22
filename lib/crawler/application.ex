@@ -13,7 +13,8 @@ defmodule Crawler.Application do
        name: Crawler.DedupPartitions,
        partitions: String.to_integer(System.get_env("CRAWLER_DEDUP_PARTITIONS", "8"))},
       {Registry, keys: :unique, name: Crawler.ControllerRegistry},
-      {DynamicSupervisor, name: Crawler.ControllerSupervisor}
+      {DynamicSupervisor, name: Crawler.ControllerSupervisor},
+      Crawler.Drainer
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Crawler.Supervisor)

@@ -67,7 +67,8 @@ defmodule Crawler.Controller do
     :monitor_refs,
     consecutive_errors: 0,
     inflight: 0,
-    backoff_ms: @initial_backoff_ms
+    backoff_ms: @initial_backoff_ms,
+    drain_notifier: nil
   ]
 
   # ========================
@@ -103,6 +104,23 @@ defmodule Crawler.Controller do
   @spec request(String.t(), String.t()) :: :ok
   def request(slug, url) when is_binary(slug) and is_binary(url) do
     :gen_statem.cast(via(slug), {:request, url})
+  end
+
+  @doc """
+  Asks the controller to drain
+
+  "Draining" means:
+
+    * rejecting every queued URL as `:shutdown`
+    * letting in-flight fetches complete naturally
+    * once `inflight == 0`, sending `{:drained, slug}` to `reply_to`
+    * stopping
+
+  Used during supervision-tree shutdown.
+  """
+  @spec drain(pid(), pid()) :: :ok
+  def drain(pid, reply_to) when is_pid(pid) and is_pid(reply_to) do
+    :gen_statem.cast(pid, {:drain, reply_to})
   end
 
   # Made public for testing and debugging.
@@ -145,6 +163,8 @@ defmodule Crawler.Controller do
 
   @impl :gen_statem
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     slug = Keyword.fetch!(opts, :slug)
     reply_to = Keyword.fetch!(opts, :reply_to)
 
@@ -175,6 +195,11 @@ defmodule Crawler.Controller do
   def active(:cast, {:request, url}, %__MODULE__{} = data) do
     data = update_in(data.queue, &:queue.in(url, &1))
     {:keep_state, data, [{:next_event, :internal, :dispatch}]}
+  end
+
+  # Drainer asked us to drain. Remember who to notify and transition.
+  def active(:cast, {:drain, notifier}, %__MODULE__{} = data) do
+    {:next_state, :draining, %{data | drain_notifier: notifier}}
   end
 
   # We've been in the "active" state for enough, fire the next request.
@@ -269,6 +294,10 @@ defmodule Crawler.Controller do
     {:keep_state, update_in(data.queue, &:queue.in(url, &1))}
   end
 
+  def throttled(:cast, {:drain, notifier}, %__MODULE__{} = data) do
+    {:next_state, :draining, %{data | drain_notifier: notifier}}
+  end
+
   # A late-arriving rate-limit bounce. Re-queue and wait for recovery.
   def throttled(:info, {:fetch_result, url, :rate_limited}, %__MODULE__{} = data) do
     data = update_in(data.queue, &:queue.in(url, &1))
@@ -322,6 +351,10 @@ defmodule Crawler.Controller do
     {:keep_state, update_in(data.queue, &:queue.in(url, &1))}
   end
 
+  def suspended(:cast, {:drain, notifier}, %__MODULE__{} = data) do
+    {:next_state, :draining, %{data | drain_notifier: notifier}}
+  end
+
   # A late-arriving rate-limit bounce. Re-queue and wait for the probe.
   def suspended(:info, {:fetch_result, url, :rate_limited}, %__MODULE__{} = data) do
     data = update_in(data.queue, &:queue.in(url, &1))
@@ -349,6 +382,106 @@ defmodule Crawler.Controller do
     end
   end
 
+  ## State: :draining
+
+  def draining(event_type, event_info, data)
+
+  # On entry: flush the queue immediately (we refuse to fetch anything
+  # new), then either stop (if nothing is in flight) or wait for
+  # outstanding Tasks to report back.
+  def draining(:enter, _previous_state, %__MODULE__{} = data) do
+    Logger.debug(
+      "controller[#{data.slug}]: -> draining (queue=#{:queue.len(data.queue)}, inflight=#{data.inflight})"
+    )
+
+    for url <- :queue.to_list(data.queue) do
+      forward_result(data, url, :shutdown)
+    end
+
+    data = put_in(data.queue, :queue.new())
+    finish_if_drained(data)
+  end
+
+  # New requests while draining are refused — synthesize :shutdown so
+  # the session's inflight counter decrements.
+  def draining(:cast, {:request, url}, %__MODULE__{} = data) do
+    forward_result(data, url, :shutdown)
+    :keep_state_and_data
+  end
+
+  # Already draining; ignore repeat drain casts.
+  def draining(:cast, {:drain, _notifier}, _data) do
+    :keep_state_and_data
+  end
+
+  # In-flight task was rate-limited. No re-queue while draining, just
+  # count it toward the drain.
+  def draining(:info, {:fetch_result, url, :rate_limited}, %__MODULE__{} = data) do
+    forward_result(data, url, :shutdown)
+    data = demonitor_for_url(data, url)
+    data = update_in(data.inflight, &(&1 - 1))
+    finish_if_drained(data)
+  end
+
+  # Real result from an in-flight task: forward as usual, count toward drain.
+  def draining(:info, {:fetch_result, url, result}, %__MODULE__{} = data) do
+    forward_result(data, url, result)
+    data = demonitor_for_url(data, url)
+    data = update_in(data.inflight, &(&1 - 1))
+    finish_if_drained(data)
+  end
+
+  def draining(:info, {:DOWN, ref, _, _, _}, %__MODULE__{} = data) do
+    case pop_in(data.monitor_refs[ref]) do
+      {nil, data} ->
+        {:keep_state, data}
+
+      {url, data} ->
+        forward_result(data, url, {:error, %RuntimeError{message: "task exited"}})
+        data = update_in(data.inflight, &(&1 - 1))
+        finish_if_drained(data)
+    end
+  end
+
+  # Swallow leftover generic timeouts from :suspended (generic timeouts
+  # survive state changes).
+  def draining({:timeout, :probe}, :probe, _data) do
+    :keep_state_and_data
+  end
+
+  ## Shutdown
+
+  # On shutdown, forward every URL this controller was responsible for
+  # back to the session as `:shutdown`. Two sources:
+  #
+  #   * queued URLs we never got to dispatch
+  #   * in-flight URLs whose tasks are still running: their
+  #     `:fetch_result` messages will hit our dead mailbox and be lost,
+  #     so we have to synthesize a result for them up front.
+  #
+  # Without this, the session's `inflight` counter would never reach 0
+  # and `crawl/2` would hang until its internal 60s timeout.
+  @impl :gen_statem
+  def terminate(reason, state, %__MODULE__{} = data) do
+    queued = :queue.len(data.queue)
+    inflight = map_size(data.monitor_refs)
+
+    Logger.info(
+      "controller[#{data.slug}]: terminate (reason=#{inspect(reason)}, state=#{state}, " <>
+        "queued=#{queued}, inflight=#{inflight})"
+    )
+
+    for url <- :queue.to_list(data.queue) do
+      forward_result(data, url, :shutdown)
+    end
+
+    for url <- Map.values(data.monitor_refs) do
+      forward_result(data, url, :shutdown)
+    end
+
+    :ok
+  end
+
   ## Helpers
 
   defp forward_result(%__MODULE__{reply_to: pid, slug: slug}, url, result) do
@@ -365,6 +498,21 @@ defmodule Crawler.Controller do
       nil ->
         data
     end
+  end
+
+  defp notify_drained(%__MODULE__{drain_notifier: pid, slug: slug}) when is_pid(pid) do
+    send(pid, {:drained, slug})
+  end
+
+  defp notify_drained(_), do: :ok
+
+  defp finish_if_drained(%__MODULE__{inflight: 0} = data) do
+    notify_drained(data)
+    {:stop, :normal, data}
+  end
+
+  defp finish_if_drained(%__MODULE__{} = data) do
+    {:keep_state, data}
   end
 
   defp bump_errors_or_suspend(%__MODULE__{} = data) do
